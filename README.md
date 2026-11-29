@@ -6,22 +6,24 @@ It provides both a real-time kernel-level scheduling agent and a Python-based Tk
 
 ## Architecture
 
-* **Backend (`cpp_engine/`)**: A high-performance C++ eBPF daemon. It hooks into the Linux `sched_ext` framework to implement EQS directly in the kernel. It tracks context switches, process migrations, and memory usage with zero-overhead using eBPF ring buffers, and dynamically adapts process quantums based on CPU/IO behavior.
+* **Backend (`cpp_engine/`)**: A high-performance C++ eBPF daemon. It hooks into the Linux `sched_ext` framework to implement EQS directly in the kernel. It tracks context switches, process migrations, and memory usage with low overhead using an eBPF ring buffer (one event per context switch), and dynamically adapts process quantums based on CPU/IO behavior.
 * **Frontend (`python_engine/`)**: A Tkinter-based Python GUI that visualizes real-time metrics (Gantt charts, multi-core utilization, fairness metrics) and allows you to explicitly switch standard CFS processes into the custom EQS policy on the fly using `pkexec`.
 
 ## Requirements
 
 * **OS:** Linux (Kernel 6.12+ with `CONFIG_SCHED_CLASS_EXT=y` enabled)
-* **Dependencies (Backend):** `clang`, `g++`, `libbpf-dev`, `linux-tools-common` (for `bpftool`), `libelf-dev`, `zlib1g-dev`
+* **Dependencies (Backend):** `clang`, `g++`, `bpftool` (e.g. `linux-tools-$(uname -r)`), `libelf-dev`, `zlib1g-dev`, `make`. libbpf is built from the pinned `cpp_engine/libbpf` submodule.
 * **Dependencies (Frontend):** Python 3.10+, `psutil`, `matplotlib`
 
 ## Build Instructions
 
 1. **Build the Backend:**
    ```bash
+   git submodule update --init      # fetches libbpf
    cd cpp_engine
    make
    ```
+   `make` dumps `vmlinux.h` from the running kernel, so build on the machine (and kernel) you will run on.
 2. **Install Python Dependencies:**
    ```bash
    pip install psutil matplotlib
@@ -41,15 +43,33 @@ python3 main.py
 * **Targeted Optimization**: Using the `SCX_OPS_SWITCH_PARTIAL` flag, EQS acts as a safe, targeted performance tuner. It only manages processes that you explicitly assign to it via the UI, leaving the rest of your OS safely on the default CFS scheduler.
 * **Algorithm Simulator**: Includes a fully-featured visual simulator comparing standard algorithms (FCFS, SJF, RR, MLQ) against the custom EQS logic.
 
-## Quantifiable Advantages of EQS
+## How EQS works
 
-When compared to standard schedulers like CFS, the Elastic Quantum Scheduler is designed to provide measurable improvements in specific scenarios:
+EQS gives each task its own timeslice (quantum) and adjusts it as the task runs:
 
-1. **Context Switch Reduction:** By dynamically scaling the timeslice up to 20ms for CPU-bound tasks, EQS heavily reduces the number of involuntary context switches. This drastically lowers kernel overhead and improves raw CPU throughput (Makespan) for heavy computational workloads (like rendering or compiling).
-2. **I/O Bound Penalty:** Tasks that yield early (I/O bound) have their maximum quantum shrunk down to 2ms. This creates a quantifiable reduction in "rogue latency"—if an interactive process suddenly becomes CPU-intensive, it is strictly capped at 2ms slices, guaranteeing it cannot instantly starve the rest of the queue.
-3. **Measurable Efficiency in Simulator:** You can use the built-in "Algorithm Simulator" tab to benchmark EQS against CFS, quantifying exact improvements in Average Wait Time (AWT), Turnaround Time (ATT), and overall CPU Utilization percentages across mock workloads.
+| How the task stopped running | What EQS concludes | Quantum change |
+| --- | --- | --- |
+| Used its whole slice | CPU-bound | +2 ms (max 20 ms) |
+| Blocked/slept before the slice ended | I/O-bound or interactive | -2 ms (min 2 ms) |
+| Preempted while still runnable | Nothing (not the task's choice) | unchanged |
 
-## Additional Improvements
+New tasks start at 4 ms. Every EQS task goes into one shared global FIFO queue.
 
-- Updated the repository for structural integrity tracking.
-- Minor enhancements for documentation clarity.
+## Expected effects (hypotheses, not yet measured)
+
+1. **Fewer involuntary context switches for CPU-bound work.** Longer slices mean fewer preemptions, which should help throughput (makespan) for work like compiling or rendering.
+2. **Shorter slices for interactive tasks.** A task that keeps sleeping early is held to short slices. This adapts rather than enforces a hard cap: if it becomes CPU-bound it grows back to 20 ms in about 9 slices.
+3. **Trade-off.** Long slices hurt latency for anything waiting behind a CPU-bound task on the same CPU. EQS is designed for throughput, not tail latency.
+
+The simulator tab compares the policies on mock workloads only. Real-kernel numbers (involuntary switches from `/proc/<pid>/status`, makespan, wakeup latency via `perf sched` or `runqlat`) still need to be measured against CFS/EEVDF.
+
+## Verifying it runs
+
+```bash
+sudo ./cpp_engine/sched_daemon        # prints JSON telemetry once a second
+cat /sys/kernel/sched_ext/state       # "enabled" while the daemon is running
+cat /sys/kernel/sched_ext/root/ops    # "eqs"
+# then move a process to EQS with the GUI's "Policy" button (sched_setscheduler(pid, 7, ...))
+```
+
+If sched_ext unloads the scheduler (a bad DSQ id, a watchdog stall), the daemon prints the kernel's exit reason to stderr and exits with code 2.

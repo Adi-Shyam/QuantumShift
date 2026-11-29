@@ -12,3 +12,5 @@ cpp_engine/sched_daemon
 # IDEs
 .vscode/
 .idea/
+cpp_engine/build/
+.DS_Store
